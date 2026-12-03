@@ -29,6 +29,7 @@ pub struct Session {
     reader: Option<JoinHandle<()>>,
     pub status: Option<portable_pty::ExitStatus>,
     closed: bool,
+    fd: libc::c_int,
 }
 
 impl Session {
@@ -61,6 +62,12 @@ impl Session {
             .context("Cannot start PTY child")?;
         drop(pair.slave);
         let pid = child.process_id().expect("Unix PTY child has a PID");
+        // Writes must remain cancellable when a child stops consuming input.
+        // SAFETY: fd belongs to the live master; preserve its existing flags.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
         let parser = Arc::new(Mutex::new(Emulator::new_with_callbacks(
             rows.max(1),
             cols.max(1),
@@ -82,6 +89,7 @@ impl Session {
             reader: None,
             status: None,
             closed: false,
+            fd,
         };
 
         session.reader = Some(thread::Builder::new().name("pty-output".into()).spawn(
@@ -98,6 +106,10 @@ impl Session {
     }
 
     pub fn write(&self, bytes: &[u8]) -> Result<()> {
+        self.write_with_cancel(bytes, &self.stop)
+    }
+
+    pub fn write_with_cancel(&self, bytes: &[u8], cancel: &AtomicBool) -> Result<()> {
         if !bytes.is_empty() {
             let mut parser = self.parser.lock().unwrap_or_else(|e| e.into_inner());
             if parser.screen().scrollback() != 0 {
@@ -105,10 +117,7 @@ impl Session {
                 self.changed.store(true, Ordering::Relaxed);
             }
         }
-        self.writer
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .write_all(bytes)?;
+        write_bytes(self.fd, &self.writer, bytes, cancel)?;
         Ok(())
     }
 
@@ -271,15 +280,54 @@ fn drain(
                     std::mem::take(&mut parser.callbacks_mut().output)
                 };
                 if !replies.is_empty() {
-                    writer
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .write_all(&replies)?;
+                    write_bytes(fd, writer, &replies, stop)?;
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
             // Linux reports EIO when the last slave descriptor closes.
             Err(error) if error.raw_os_error() == Some(libc::EIO) => return Ok(()),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn write_bytes(
+    fd: libc::c_int,
+    writer: &Writer,
+    mut bytes: &[u8],
+    cancel: &AtomicBool,
+) -> io::Result<()> {
+    let mut writer = loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        match writer.try_lock() {
+            Ok(writer) => break writer,
+            Err(std::sync::TryLockError::Poisoned(error)) => break error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(1)),
+        }
+    };
+    while !bytes.is_empty() && !cancel.load(Ordering::Relaxed) {
+        match writer.write(bytes) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(count) => bytes = &bytes[count..],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                let mut pollfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                // SAFETY: fd remains owned by the session until both I/O workers stop.
+                if unsafe { libc::poll(&mut pollfd, 1, 10) } < 0 {
+                    let error = io::Error::last_os_error();
+                    if error.kind() != io::ErrorKind::Interrupted {
+                        return Err(error);
+                    }
+                }
+            }
             Err(error) => return Err(error),
         }
     }

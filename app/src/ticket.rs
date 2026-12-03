@@ -18,7 +18,16 @@ impl PendingPaste {
     }
 
     /// Wait for bracketed paste so multiline text cannot act as Enter presses.
+    #[cfg(test)]
     pub fn poll(&self, session: &Session) -> Result<bool> {
+        self.poll_with_cancel(session, &std::sync::atomic::AtomicBool::new(false))
+    }
+
+    pub fn poll_with_cancel(
+        &self,
+        session: &Session,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool> {
         ensure!(
             Instant::now() < self.deadline,
             "The agent is not ready to accept the ticket. Paste the ticket manually when ready."
@@ -32,7 +41,7 @@ impl PendingPaste {
         if !ready {
             return Ok(false);
         }
-        session.write(&input::paste(&self.text, true))?;
+        session.write_with_cancel(&input::paste(&self.text, true), cancel)?;
         Ok(true)
     }
 }

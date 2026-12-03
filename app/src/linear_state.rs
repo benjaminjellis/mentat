@@ -278,14 +278,15 @@ impl Linear {
         });
     }
 
-    /// Run one Linear operation off the UI thread. Any worker still running is
-    /// joined first, so only the newest one can report into the fresh channel.
+    /// Give each operation its own channel. Retire the previous worker without
+    /// waiting for its runtime or database connection to shut down.
     fn spawn_worker(
         &mut self,
         operation: impl FnOnce(Store, Arc<AtomicBool>, Sender<Update>) + Send + 'static,
     ) {
+        self.cancel.store(true, Ordering::Relaxed);
         if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+            self.retired_workers.push(worker);
         }
         self.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.cancel.clone();

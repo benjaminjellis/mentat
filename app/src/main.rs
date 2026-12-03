@@ -1,5 +1,6 @@
 mod agent_session;
 mod app;
+mod background;
 mod browser;
 mod cli;
 mod clipboard;
@@ -9,6 +10,7 @@ mod host;
 mod issue_form;
 mod linear_state;
 mod logging;
+mod pane;
 mod session;
 mod settings;
 mod ticket;

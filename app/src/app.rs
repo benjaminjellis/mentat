@@ -1,14 +1,13 @@
 use crate::{
-    agent_session,
+    background::Task,
     config::Config,
     host::{Host, TerminalGuard, draw_frame, host_disconnected, host_io},
     linear_state::Linear,
+    pane::Input,
     session::{Pane, TicketSession, View, content_area},
     settings,
-    ticket::PendingPaste,
-    workspace::Workspaces,
+    workspace::{Workspace, Workspaces},
 };
-use ::terminal::input;
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use crossterm::{
@@ -22,9 +21,9 @@ use crossterm::{
 use ratatui::{Terminal, backend::CrosstermBackend, layout::Rect};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::{self, BufWriter, IsTerminal, Write},
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -50,11 +49,17 @@ struct StatusPicker {
     selected: usize,
 }
 
-struct PendingOpen {
-    ticket_id: String,
-    child: Child,
-    success: String,
-    failure: String,
+struct ClipboardPaste {
+    fallback: Option<String>,
+    ticket: Option<String>,
+    view: View,
+    editing: Option<String>,
+    searching: bool,
+}
+
+struct CleanupResult {
+    ticket: String,
+    result: Result<bool>,
 }
 
 impl MouseOutcome {
@@ -68,7 +73,7 @@ impl MouseOutcome {
 
 struct App {
     config: Config,
-    workspaces: Workspaces,
+    workspaces: Arc<Workspaces>,
     sessions: HashMap<String, TicketSession>,
     current: Option<String>,
     linear: Linear,
@@ -79,8 +84,14 @@ struct App {
     selection: Option<ui::TerminalSelection>,
     overview_selection: Option<ui::TextSelection>,
     clipboard: Option<String>,
-    openers: Vec<PendingOpen>,
-    pushes: HashMap<String, crate::workspace::Push>,
+    operations: HashMap<String, Task<String>>,
+    retired: Vec<Task<()>>,
+    native_clipboard: crate::clipboard::Clipboard,
+    clipboard_paste: Option<ClipboardPaste>,
+    cleanup_scan: Option<Task<Vec<Workspace>>>,
+    cleanup: Option<Task<Vec<CleanupResult>>>,
+    cleaning: HashSet<String>,
+    closed: Vec<String>,
     help: bool,
     status: bool,
     quit_prompt: bool,
@@ -98,6 +109,42 @@ pub fn run(config: Config) -> Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         bail!("Mentat needs an interactive terminal");
     }
+    let mut initialization = Task::spawn(move |_| load(config));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut signals = Vec::new();
+    for signal in [SIGINT, SIGTERM, SIGHUP] {
+        signals.push(signal_hook::flag::register(signal, stop.clone())?);
+    }
+    let old_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        drop(TerminalGuard);
+        old_hook(info);
+    }));
+    let _guard = TerminalGuard::enter()?;
+    let output: Box<dyn Write> = Box::new(BufWriter::new(io::stdout()));
+    let mut host = Terminal::new(CrosstermBackend::new(output))?;
+    let mut shutdown = None;
+    let result = (|| {
+        let Some(mut app) = wait_for_app(&mut initialization, &mut host, &stop)? else {
+            return Ok(());
+        };
+        let result = app.event_loop(&mut host, &stop);
+        shutdown = Some(Task::spawn(move |_| app.shutdown()));
+        result
+    })();
+    // Discard Ratatui's redundant cleanup output if the host has disconnected.
+    *host.backend_mut() = CrosstermBackend::new(Box::new(io::sink()));
+    drop(host);
+    drop(_guard);
+    for signal in signals {
+        signal_hook::low_level::unregister(signal);
+    }
+    // Any remaining waits happen after the UI closes; workers own all teardown.
+    let stopped = shutdown.map_or(Ok(()), Task::finish);
+    result.and(stopped)
+}
+
+fn load(config: Config) -> Result<App> {
     tracing::info!(workspace_backend = ?config.workspace, agent = config.agent.name(), "Opening repository");
     let workspaces = Workspaces::open(
         &config.cwd,
@@ -113,9 +160,9 @@ pub fn run(config: Config) -> Result<()> {
     let (store, snapshot, workspace) =
         workspaces.linear_state(&settings::directory()?, config.linear.as_ref())?;
     let linear = Linear::new(config.linear.clone(), tracked, store, snapshot, workspace);
-    let mut app = App {
+    Ok(App {
         config,
-        workspaces,
+        workspaces: Arc::new(workspaces),
         sessions: HashMap::new(),
         current: None,
         linear,
@@ -126,8 +173,14 @@ pub fn run(config: Config) -> Result<()> {
         selection: None,
         overview_selection: None,
         clipboard: None,
-        openers: Vec::new(),
-        pushes: HashMap::new(),
+        operations: HashMap::new(),
+        retired: Vec::new(),
+        native_clipboard: crate::clipboard::Clipboard::start(),
+        clipboard_paste: None,
+        cleanup_scan: None,
+        cleanup: None,
+        cleaning: HashSet::new(),
+        closed: Vec::new(),
         help: false,
         status: false,
         quit_prompt: false,
@@ -139,39 +192,82 @@ pub fn run(config: Config) -> Result<()> {
         overview_scroll: 0,
         next_refresh: Instant::now() + Duration::from_secs(60),
         next_cleanup: Instant::now(),
-    };
-    let stop = Arc::new(AtomicBool::new(false));
-    let mut signals = Vec::new();
-    for signal in [SIGINT, SIGTERM, SIGHUP] {
-        signals.push(signal_hook::flag::register(signal, stop.clone())?);
-    }
-    let old_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        drop(TerminalGuard);
-        old_hook(info);
-    }));
-    let _guard = TerminalGuard::enter()?;
-    let output: Box<dyn Write> = Box::new(BufWriter::new(io::stdout()));
-    let mut host = Terminal::new(CrosstermBackend::new(output))?;
-    let result = app.event_loop(&mut host, &stop);
-    // TerminalGuard restores the real terminal. Ratatui's Drop also tries to
-    // show the cursor and uses eprintln! on failure, which panics if the host
-    // has closed stderr too. Discard that redundant cleanup output.
-    *host.backend_mut() = CrosstermBackend::new(Box::new(io::sink()));
-    let mut shutdown = None;
-    for session in app.sessions.values_mut() {
-        if let Err(error) = session.shutdown() {
-            shutdown.get_or_insert(error);
+    })
+}
+
+fn wait_for_app(task: &mut Task<App>, host: &mut Host, stop: &AtomicBool) -> Result<Option<App>> {
+    loop {
+        if stop.load(Ordering::Relaxed) || host_disconnected()? {
+            return Ok(None);
+        }
+        if let Some(result) = task.poll() {
+            return result.map(Some);
+        }
+        if host_io(draw_frame(host, |frame| {
+            frame.render_widget(
+                ratatui::widgets::Paragraph::new("Opening repository…"),
+                frame.area(),
+            );
+            SetCursorStyle::DefaultUserShape
+        }))?
+        .is_none()
+        {
+            return Ok(None);
+        }
+        let Some(ready) = host_io(event::poll(POLL))? else {
+            return Ok(None);
+        };
+        if ready {
+            let Some(event) = host_io(event::read())? else {
+                return Ok(None);
+            };
+            if let Event::Key(key) = event
+                && (key.code == KeyCode::Char('q')
+                    || (key.code == KeyCode::Char('c')
+                        && key.modifiers.contains(KeyModifiers::CONTROL)))
+            {
+                return Ok(None);
+            }
         }
     }
-    let shutdown = shutdown.map_or(Ok(()), Err);
-    for signal in signals {
-        signal_hook::low_level::unregister(signal);
-    }
-    result.and(shutdown)
 }
 
 impl App {
+    /// Runs on a worker after the event loop returns.
+    fn shutdown(mut self) -> Result<()> {
+        for task in self.operations.values() {
+            task.cancel();
+        }
+        if let Some(task) = &self.cleanup {
+            task.cancel();
+        }
+        for session in self.sessions.values() {
+            for child in session.children.iter().flatten() {
+                child.cancel();
+            }
+        }
+        let mut error = None;
+        for session in self.sessions.values_mut() {
+            if let Err(e) = session.shutdown() {
+                error.get_or_insert(e);
+            }
+        }
+        for (_, task) in self.operations.drain() {
+            let _ = task.finish();
+        }
+        if let Some(task) = self.cleanup.take() {
+            let _ = task.finish();
+        }
+        if let Some(task) = self.cleanup_scan.take() {
+            let _ = task.finish();
+        }
+        for task in self.retired.drain(..) {
+            let _ = task.finish();
+        }
+        self.native_clipboard.shutdown();
+        error.map_or(Ok(()), Err)
+    }
+
     fn session(&self) -> Option<&TicketSession> {
         self.current.as_ref().and_then(|id| self.sessions.get(id))
     }
@@ -226,13 +322,13 @@ impl App {
         self.ensure_session(&issue)?;
         self.current = Some(issue.id.clone());
         let area = self.content_area(size);
-        match view {
-            View::Primary => self.open_agent(&issue, paste, area)?,
-            View::Editor | View::Shell => {
-                let pane = view.pane().expect("editor and shell are panes");
-                self.session_mut(&issue.id).open_pane(pane, area)?;
+        if let Some(pane) = view.pane() {
+            self.session_mut(&issue.id)
+                .open_pane(pane, area, &issue, paste)?;
+            if pane == Pane::Primary && self.config.agent_mode {
+                self.config.resume = None;
+                self.config.new_conversation = false;
             }
-            View::Manager | View::Overview => {}
         }
         self.session_mut(&issue.id).last = view;
         self.view = view;
@@ -259,69 +355,14 @@ impl App {
         if self.sessions.contains_key(&issue.id) {
             return Ok(());
         }
-        let record = self.workspaces.ensure(&issue.id, &issue.identifier)?;
-        let lock = self.workspaces.lock(&record)?;
-        let mut config = self.config.clone();
-        config.cwd = record.path;
-        if config.resume.is_none() && !config.new_conversation {
-            config.resume = self
-                .workspaces
-                .conversation(&issue.id, config.agent.name())?;
-        }
+        anyhow::ensure!(
+            !self.cleaning.contains(&issue.id),
+            "Workspace cleanup is active; try again shortly"
+        );
         self.sessions.insert(
             issue.id.clone(),
-            TicketSession {
-                config,
-                children: [None, None, None],
-                startup: None,
-                starting_at: None,
-                last: View::Primary,
-                paste: None,
-                _lock: lock,
-            },
+            TicketSession::new(self.config.clone(), issue.clone(), self.workspaces.clone()),
         );
-        self.linear.tracked = self
-            .workspaces
-            .list()?
-            .into_iter()
-            .map(|w| w.ticket_id)
-            .collect();
-        Ok(())
-    }
-
-    /// Open the primary pane. A plain command starts at once; an agent first
-    /// prepares its conversation in the background and spawns when that lands.
-    fn open_agent(&mut self, issue: &linear::Issue, paste: bool, area: Rect) -> Result<()> {
-        // Disjoint borrows: the session is read and written while the global
-        // config's one-shot conversation options are cleared.
-        let App {
-            sessions, config, ..
-        } = self;
-        let session = sessions.get_mut(&issue.id).expect("ticket session exists");
-        if session.pane(Pane::Primary).is_some() {
-            // The agent is already running, so Enter sends the ticket again.
-            // A prompt that was busy when the ticket first arrived, such as
-            // one asking about a new directory, never received it.
-            if paste && session.config.agent_mode {
-                session.paste = Some(PendingPaste::new(issue));
-            }
-            return Ok(());
-        }
-        if session.startup.is_some() {
-            return Ok(());
-        }
-        if !session.config.agent_mode {
-            return session.open_pane(Pane::Primary, area);
-        }
-        let seed = paste && (session.config.resume.is_none() || session.config.new_conversation);
-        tracing::info!(ticket_id = %issue.id, agent = session.config.agent.name(), "Starting agent");
-        session.startup = Some(agent_session::Startup::start(
-            session.config.clone(),
-            seed.then(|| issue.clone()),
-        ));
-        session.starting_at = Some(Instant::now());
-        config.resume = None;
-        config.new_conversation = false;
         Ok(())
     }
 
@@ -338,21 +379,27 @@ impl App {
         {
             self.selection_changed();
         }
-        redraw |= self.poll_openers();
-        redraw |= self.poll_pushes();
+        self.retired.retain_mut(|task| task.poll().is_none());
+        redraw |= self.poll_operations();
+        redraw |= self.poll_clipboard()?;
         redraw |= self.poll_linear()?;
         redraw |= self.poll_sessions()?;
         redraw |= self.poll_cleanup()?;
         Ok(redraw)
     }
 
-    fn poll_pushes(&mut self) -> bool {
+    fn poll_operations(&mut self) -> bool {
         let mut redraw = false;
-        self.pushes.retain(|id, push| {
-            let message = match push.poll() {
-                Ok(None) => return true,
-                Ok(Some(message)) => message,
-                Err(error) => format!("{error:#}"),
+        self.operations.retain(|id, task| {
+            let Some(result) = task.poll() else {
+                return true;
+            };
+            let message = match result {
+                Ok(message) => message,
+                Err(error) => {
+                    crate::logging::failure("workspace_action", &error);
+                    format!("{error:#}")
+                }
             };
             self.notice = message.clone();
             record_event(&mut self.activity, id.clone(), message);
@@ -360,6 +407,29 @@ impl App {
             false
         });
         redraw
+    }
+
+    fn poll_clipboard(&mut self) -> Result<bool> {
+        let Some(result) = self.native_clipboard.poll() else {
+            return Ok(false);
+        };
+        let Some(target) = self.clipboard_paste.take() else {
+            return Ok(false);
+        };
+        let result = result.or_else(|error| target.fallback.ok_or(error));
+        // A late clipboard response must not paste into a different pane or form.
+        if target.ticket != self.current
+            || target.view != self.view
+            || target.editing != self.editing
+            || target.searching != self.searching
+        {
+            return Ok(false);
+        }
+        match result {
+            Ok(text) => self.paste(&text)?,
+            Err(error) => self.notice = format!("{error:#}"),
+        }
+        Ok(true)
     }
 
     fn poll_edits(&mut self) -> bool {
@@ -432,34 +502,10 @@ impl App {
         redraw
     }
 
-    /// Report the outcome of an external application launcher once it exits.
-    fn poll_openers(&mut self) -> bool {
-        let mut redraw = false;
-        self.openers
-            .retain_mut(|opener| match opener.child.try_wait() {
-                Ok(None) => true,
-                result => {
-                    let message = match result {
-                        Ok(Some(status)) if status.success() => &opener.success,
-                        _ => &opener.failure,
-                    };
-                    record_event(
-                        &mut self.activity,
-                        opener.ticket_id.clone(),
-                        message.clone(),
-                    );
-                    redraw = true;
-                    false
-                }
-            });
-        redraw
-    }
-
     /// Retire workspaces whose tickets closed, and refresh issues on a timer.
     fn poll_linear(&mut self) -> Result<bool> {
         if !self.linear.closed.is_empty() {
-            self.workspaces
-                .mark_closed(&std::mem::take(&mut self.linear.closed))?;
+            self.closed.append(&mut self.linear.closed);
             self.next_cleanup = Instant::now();
         }
         if Instant::now() >= self.next_refresh {
@@ -472,116 +518,189 @@ impl App {
     /// Advance every ticket: finish agent startup, reap exited terminals, and
     /// deliver a pending ticket paste once the agent accepts one.
     fn poll_sessions(&mut self) -> Result<bool> {
-        // Destructuring keeps the field borrows disjoint while the loop holds
-        // `sessions` mutably and still writes to `view` and `notice`.
-        let App {
-            sessions,
-            workspaces,
-            current,
-            view: current_view,
-            sidebar_visible,
-            notice,
-            activity,
-            ..
-        } = self;
         let mut redraw = false;
-        for (id, session) in sessions.iter_mut() {
-            let visible = current.as_ref() == Some(id);
-            let pane_view = session.pane_view(*current_view);
-            match session.advance_startup(id, workspaces, *sidebar_visible) {
-                Ok(false) => {}
+        let mut failed = Vec::new();
+        for (id, session) in &mut self.sessions {
+            match session.poll_preparation() {
                 Ok(true) => {
-                    record_event(activity, id.clone(), "Agent started.".into());
-                    redraw = true;
-                }
-                Err(error) => {
-                    crate::logging::failure("agent_startup", &error);
-                    *notice = format!("Agent startup failed: {error:#}");
-                    record_event(activity, id.clone(), notice.clone());
-                    if visible {
-                        *current_view = View::Manager;
+                    if !self.linear.tracked.contains(id) {
+                        self.linear.tracked.push(id.clone());
                     }
                     redraw = true;
                 }
+                Ok(false) => {}
+                Err(error) => {
+                    failed.push(id.clone());
+                    crate::logging::failure("workspace_startup", &error);
+                    record_event(&mut self.activity, id.clone(), format!("{error:#}"));
+                    redraw = true;
+                }
             }
-            redraw |= session.note_first_output(id);
+            let visible = self.current.as_ref() == Some(id);
+            let pane_view = session.pane_view(self.view);
             for (pane, slot) in Pane::ALL.into_iter().zip(&mut session.children) {
-                let Some(child) = slot else { continue };
-                if child.poll_exit()? {
-                    tracing::info!(ticket_id = %id, "Ticket terminal exited");
+                let Some(child) = slot else {
+                    continue;
+                };
+                child.set_active(visible && self.view == pane.view());
+                let result = child.poll();
+                for notice in child.notices.drain(..) {
+                    record_event(&mut self.activity, id.clone(), notice);
+                    redraw = true;
+                }
+                if let Some(config) = child.config.take()
+                    && pane == Pane::Primary
+                {
+                    session.config = config;
+                }
+                if pane == Pane::Primary
+                    && session.starting_at.is_some()
+                    && !child.screen.contents().trim().is_empty()
+                {
+                    let started = session.starting_at.take().unwrap();
+                    tracing::info!(ticket_id = %id, elapsed_ms = started.elapsed().as_millis() as u64, "Agent produced output");
+                    redraw = true;
+                }
+                let mut failure = None;
+                let exited = match result {
+                    Ok((changed, exited)) => {
+                        redraw |= changed && visible && pane_view == pane.view();
+                        exited
+                    }
+                    Err(error) => {
+                        crate::logging::failure("terminal", &error);
+                        failure = Some(format!("Agent startup failed: {error:#}"));
+                        true
+                    }
+                };
+                if exited {
                     let message = match pane {
                         Pane::Primary => "Agent exited · a to reopen",
                         Pane::Editor => "Editor exited · e to reopen",
                         Pane::Shell => "Shell exited · t to reopen",
                     };
-                    record_event(activity, id.clone(), message.into());
-                    redraw = true;
-                    child.shutdown()?;
+                    record_event(
+                        &mut self.activity,
+                        id.clone(),
+                        failure.unwrap_or_else(|| message.into()),
+                    );
                     *slot = None;
                     if pane == Pane::Primary {
                         session.starting_at = None;
                     }
                     if visible && pane_view == pane.view() {
-                        *current_view = View::Manager;
-                        *notice = "Terminal exited. Open it again to restart.".into();
-                        redraw = true;
+                        self.view = View::Manager;
+                        self.notice = "Terminal exited. Open it again to restart.".into();
                     }
-                } else {
-                    redraw |= child.changed.swap(false, Ordering::Relaxed)
-                        && visible
-                        && pane_view == pane.view();
+                    redraw = true;
                 }
             }
-            if let Err(error) = session.deliver_paste(visible && *current_view == View::Primary) {
-                crate::logging::failure("ticket_paste", &error);
-                *notice = error.to_string();
-                record_event(activity, id.clone(), notice.clone());
-                *current_view = View::Manager;
-                redraw = true;
+        }
+        for id in failed {
+            if let Some(mut session) = self.sessions.remove(&id) {
+                self.retired.push(Task::spawn(move |_| session.shutdown()));
             }
         }
         Ok(redraw)
     }
 
-    /// Remove the workspaces of closed tickets once nothing is using them.
+    /// Scan and remove closed workspaces in workers. The UI only reserves tickets
+    /// and applies results, so cleanup cannot race a new session or push.
     fn poll_cleanup(&mut self) -> Result<bool> {
-        if Instant::now() < self.next_cleanup {
-            return Ok(false);
-        }
         let mut redraw = false;
-        for record in self.workspaces.list()?.into_iter().filter(|w| w.cleanup) {
-            if self.pushes.contains_key(&record.ticket_id) {
-                continue;
-            }
-            if self
-                .sessions
-                .get(&record.ticket_id)
-                .is_some_and(TicketSession::has_children)
-            {
-                self.notice = "Closed ticket workspace retained until its terminals exit.".into();
-                self.record(record.ticket_id.clone(), self.notice.clone());
-                redraw = true;
-                continue;
-            }
-            self.sessions.remove(&record.ticket_id);
-            match self.workspaces.cleanup(&record) {
-                Ok(true) => {
-                    self.notice = "Closed ticket workspace removed.".into();
-                    self.linear.tracked.retain(|id| id != &record.ticket_id);
+        if let Some(result) = self.cleanup.as_mut().and_then(Task::poll) {
+            self.cleanup = None;
+            self.cleaning.clear();
+            self.next_cleanup = Instant::now() + Duration::from_secs(5);
+            match result {
+                Ok(results) => {
+                    for CleanupResult { ticket: id, result } in results {
+                        let message = match result {
+                            Ok(true) => {
+                                self.linear.tracked.retain(|tracked| tracked != &id);
+                                "Closed ticket workspace removed.".into()
+                            }
+                            Ok(false) => {
+                                "Closed ticket workspace retained because it has local changes."
+                                    .into()
+                            }
+                            Err(error) => {
+                                crate::logging::failure("workspace_cleanup", &error);
+                                format!("Workspace cleanup deferred: {error:#}")
+                            }
+                        };
+                        self.record(id, message);
+                    }
                 }
-                Ok(false) => {
-                    self.notice =
-                        "Closed ticket workspace retained because it has local changes.".into();
-                }
-                Err(error) => {
-                    crate::logging::failure("workspace_cleanup", &error);
-                    self.notice = format!("Workspace cleanup deferred: {error:#}");
-                }
+                Err(error) => self.notice = format!("Workspace cleanup deferred: {error:#}"),
             }
-            self.record(record.ticket_id.clone(), self.notice.clone());
             redraw = true;
         }
-        self.next_cleanup = Instant::now() + Duration::from_secs(5);
+        if let Some(result) = self.cleanup_scan.as_mut().and_then(Task::poll) {
+            self.cleanup_scan = None;
+            self.next_cleanup = Instant::now() + Duration::from_secs(5);
+            match result {
+                Ok(records) => {
+                    let mut candidates = Vec::new();
+                    let mut retired = Vec::new();
+                    for record in records.into_iter().filter(|record| record.cleanup) {
+                        if self.operations.contains_key(&record.ticket_id) {
+                            continue;
+                        }
+                        if self
+                            .sessions
+                            .get(&record.ticket_id)
+                            .is_some_and(TicketSession::has_children)
+                        {
+                            self.record(
+                                record.ticket_id,
+                                "Closed ticket workspace retained until its terminals exit.".into(),
+                            );
+                            redraw = true;
+                            continue;
+                        }
+                        if let Some(session) = self.sessions.remove(&record.ticket_id) {
+                            retired.push(session);
+                        }
+                        self.cleaning.insert(record.ticket_id.clone());
+                        candidates.push(record);
+                    }
+                    if !candidates.is_empty() {
+                        let workspaces = self.workspaces.clone();
+                        self.cleanup = Some(Task::spawn(move |cancel| {
+                            drop(retired); // Release idle session locks off the UI thread.
+                            let mut results = Vec::new();
+                            for record in candidates {
+                                if cancel.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                let result = workspaces.cleanup(&record);
+                                results.push(CleanupResult {
+                                    ticket: record.ticket_id,
+                                    result,
+                                });
+                            }
+                            Ok(results)
+                        }));
+                    }
+                }
+                Err(error) => {
+                    self.notice = format!("Workspace cleanup deferred: {error:#}");
+                    redraw = true;
+                }
+            }
+        }
+        if self.cleanup_scan.is_none()
+            && self.cleanup.is_none()
+            && Instant::now() >= self.next_cleanup
+        {
+            let workspaces = self.workspaces.clone();
+            let closed = std::mem::take(&mut self.closed);
+            self.cleanup_scan = Some(Task::spawn(move |_| {
+                workspaces.mark_closed(&closed)?;
+                workspaces.list()
+            }));
+        }
         Ok(redraw)
     }
 
@@ -722,11 +841,10 @@ impl App {
             frame.render_widget(selection, content);
             SetCursorStyle::DefaultUserShape
         } else {
-            let parser = child.parser.lock().unwrap_or_else(|e| e.into_inner());
             let focused = self.view != View::Manager && !self.modal_open();
-            ui::draw_terminal(frame, content, parser.screen(), focused);
+            ui::draw_terminal(frame, content, &child.screen, focused);
             if focused {
-                parser.callbacks().cursor_style
+                child.cursor_style
             } else {
                 SetCursorStyle::DefaultUserShape
             }
@@ -822,9 +940,16 @@ impl App {
                     }
                 }
                 KeyCode::Char('v') => {
-                    let text = crate::clipboard::paste()
-                        .or_else(|error| self.clipboard.clone().ok_or(error))?;
-                    self.paste(&text)?;
+                    if self.clipboard_paste.is_none() {
+                        self.native_clipboard.paste()?;
+                        self.clipboard_paste = Some(ClipboardPaste {
+                            fallback: self.clipboard.clone(),
+                            ticket: self.current.clone(),
+                            view: self.view,
+                            editing: self.editing.clone(),
+                            searching: self.searching,
+                        });
+                    }
                     return Ok(false);
                 }
                 _ => {}
@@ -945,12 +1070,7 @@ impl App {
         let Some(child) = self.session().and_then(|s| s.child(self.view)) else {
             return Ok(());
         };
-        let cursor = {
-            let mut parser = child.parser.lock().unwrap_or_else(|e| e.into_inner());
-            parser.screen_mut().set_scrollback(0);
-            parser.screen().application_cursor()
-        };
-        child.write(&input::encode(key, cursor))
+        child.send(Input::Key(key))
     }
 
     /// Ticket and application shortcuts, active while the sidebar has focus.
@@ -1118,32 +1238,54 @@ impl App {
         }
     }
 
+    fn ticket_operation(
+        &mut self,
+        issue: linear::Issue,
+        operation: impl FnOnce(&std::path::Path, Arc<AtomicBool>) -> Result<String> + Send + 'static,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            !self.operations.contains_key(&issue.id),
+            "An operation is already active for this ticket"
+        );
+        self.ensure_session(&issue)?;
+        let context = self.sessions[&issue.id].context.clone();
+        self.operations.insert(
+            issue.id,
+            Task::spawn(move |cancel| {
+                let directory = &context.wait(&cancel)?.config.cwd;
+                operation(directory, cancel)
+            }),
+        );
+        Ok(())
+    }
+
+    fn selected_issue(&self) -> Result<linear::Issue> {
+        self.linear
+            .issue()
+            .cloned()
+            .context("Select a Linear ticket first")
+    }
+
     fn push_ticket(&mut self) -> Result<()> {
         anyhow::ensure!(
             self.config.workspace == crate::settings::WorkspaceKind::Jj,
             "jj git push requires the jj workspace backend"
         );
-        let issue = self
-            .linear
-            .issue()
-            .context("Select a Linear ticket first")?
-            .clone();
-        anyhow::ensure!(
-            !self.pushes.contains_key(&issue.id),
-            "A push is already active for this ticket"
+        let issue = self.selected_issue()?;
+        self.record(
+            issue.id.clone(),
+            format!("Started jj git push for {}.", issue.identifier),
         );
-        self.ensure_session(&issue)?;
-        let directory = &self
-            .sessions
-            .get(&issue.id)
-            .expect("ticket session exists")
-            .config
-            .cwd;
-        let push = crate::workspace::Push::start(directory)?;
-        self.pushes.insert(issue.id.clone(), push);
-        self.notice = format!("Started jj git push for {}.", issue.identifier);
-        self.record(issue.id, self.notice.clone());
-        Ok(())
+        self.ticket_operation(issue, |directory, cancel| {
+            let mut push = crate::workspace::Push::start(directory)?;
+            loop {
+                anyhow::ensure!(!cancel.load(Ordering::Relaxed), "Push cancelled");
+                if let Some(message) = push.poll()? {
+                    return Ok(message);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        })
     }
 
     fn describe_ticket(&mut self) -> Result<()> {
@@ -1151,25 +1293,12 @@ impl App {
             self.config.workspace == crate::settings::WorkspaceKind::Jj,
             "Linear descriptions require the jj workspace backend"
         );
-
-        let issue = self
-            .linear
-            .issue()
-            .context("Select a Linear ticket first")?
-            .clone();
-
-        self.ensure_session(&issue)?;
-        let directory = &self
-            .sessions
-            .get(&issue.id)
-            .expect("ticket session exists")
-            .config
-            .cwd;
+        let issue = self.selected_issue()?;
         let description = format!("[{}] {}", issue.identifier, issue.title);
-        crate::workspace::describe(directory, &description)?;
-        self.notice = format!("Set description at @ to {description}");
-        self.record(issue.id, self.notice.clone());
-        Ok(())
+        self.ticket_operation(issue, move |directory, _| {
+            crate::workspace::describe(directory, &description)?;
+            Ok(format!("Set description at @ to {description}"))
+        })
     }
 
     fn create_bookmark(&mut self) -> Result<()> {
@@ -1177,90 +1306,77 @@ impl App {
             self.config.workspace == crate::settings::WorkspaceKind::Jj,
             "Linear bookmarks require the jj workspace backend"
         );
-        let issue = self
-            .linear
-            .issue()
-            .context("Select a Linear ticket first")?
-            .clone();
+        let issue = self.selected_issue()?;
         let name = issue
             .branch_name
-            .as_deref()
+            .as_ref()
             .filter(|name| !name.trim().is_empty())
-            .context("This issue has no Linear branch name; press r to refresh issues")?;
-        self.ensure_session(&issue)?;
-        let directory = &self
-            .sessions
-            .get(&issue.id)
-            .expect("ticket session exists")
-            .config
-            .cwd;
-        crate::workspace::create_bookmark(directory, name)?;
-        self.notice = format!(
-            "Set bookmark {name} at @ in {} and track it on origin.",
-            issue.identifier
-        );
-        self.record(issue.id, self.notice.clone());
-        Ok(())
+            .context("This issue has no Linear branch name; press r to refresh issues")?
+            .clone();
+        let identifier = issue.identifier.clone();
+        self.ticket_operation(issue, move |directory, _| {
+            crate::workspace::create_bookmark(directory, &name)?;
+            Ok(format!(
+                "Set bookmark {name} at @ in {identifier} and track it on origin."
+            ))
+        })
     }
 
     fn open_workspace(&mut self, application: &str) -> Result<()> {
         anyhow::ensure!(cfg!(target_os = "macos"), "This shortcut requires macOS");
-        let issue = self
-            .linear
-            .issue()
-            .cloned()
-            .context("Select a Linear ticket first")?;
-        self.ensure_session(&issue)?;
-        let directory = &self.sessions[&issue.id].config.cwd;
-        let child = Command::new("open")
-            .args(["-a", application])
-            .arg(directory)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .with_context(|| format!("Cannot open workspace in {application}"))?;
-        self.openers.push(PendingOpen {
-            ticket_id: issue.id.clone(),
-            child,
-            success: format!("Opened in {application}."),
-            failure: format!(
-                "Could not open {application}. Check that {application} is installed."
-            ),
-        });
+        let issue = self.selected_issue()?;
         self.record(
-            issue.id,
+            issue.id.clone(),
             format!("Opening {} in {application}…", issue.identifier),
         );
-        Ok(())
+        let application = application.to_owned();
+        self.ticket_operation(issue, move |directory, _| {
+            let status = Command::new("open")
+                .args(["-a", &application])
+                .arg(directory)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .with_context(|| format!("Cannot open workspace in {application}"))?;
+            anyhow::ensure!(
+                status.success(),
+                "Could not open {application}. Check that {application} is installed."
+            );
+            Ok(format!("Opened in {application}."))
+        })
     }
 
-    /// Hand the selected ticket to the system browser, reported once it exits.
     fn open_in_linear(&mut self) -> Result<()> {
-        let issue = self
-            .linear
-            .issue()
-            .context("Select a Linear ticket first")?;
+        let issue = self.selected_issue()?;
         anyhow::ensure!(
             issue.url.starts_with("https://linear.app/"),
             "This ticket does not have a valid Linear URL"
         );
-        let child = crate::browser::open(&issue.url).spawn().with_context(|| {
-            format!(
-                "Cannot open Linear; check that {} is installed",
-                crate::browser::program()
-            )
-        })?;
-        let id = issue.id.clone();
-        let message = format!("Opening {} in Linear…", issue.identifier);
-        self.openers.push(PendingOpen {
-            ticket_id: id.clone(),
-            child,
-            success: "Opened issue in Linear.".into(),
-            failure: "Could not open Linear. Check your system's default browser or URL handler."
-                .into(),
-        });
-        self.record(id, message);
+        anyhow::ensure!(
+            !self.operations.contains_key(&issue.id),
+            "An operation is already active for this ticket"
+        );
+        self.record(
+            issue.id.clone(),
+            format!("Opening {} in Linear…", issue.identifier),
+        );
+        self.operations.insert(
+            issue.id,
+            Task::spawn(move |_| {
+                let status = crate::browser::open(&issue.url).status().with_context(|| {
+                    format!(
+                        "Cannot open Linear; check that {} is installed",
+                        crate::browser::program()
+                    )
+                })?;
+                anyhow::ensure!(
+                    status.success(),
+                    "Could not open Linear. Check your system's default browser or URL handler."
+                );
+                Ok("Opened issue in Linear.".into())
+            }),
+        );
         Ok(())
     }
 
@@ -1380,27 +1496,19 @@ impl App {
             outcome.redraw |= self.selection.take().is_some();
         }
         if inside && let Some(child) = self.session().and_then(|s| s.child(self.pane_view())) {
-            let mut parser = child.parser.lock().unwrap_or_else(|e| e.into_inner());
-            let before = parser.screen().scrollback();
-            if input::scroll_history(parser.screen_mut(), mouse) {
-                outcome.redraw |= parser.screen().scrollback() != before;
-                return Ok(outcome);
-            }
-            let screen = parser.screen();
+            let screen = &child.screen;
             let mode = screen.mouse_protocol_mode();
-            // Agents that never ask for mouse reporting leave the wheel and the
-            // selection to us; the others steer their own view.
             let ours = mode == ::terminal::input::MouseProtocolMode::None;
             if mouse.kind == MouseEventKind::Down(MouseButton::Left)
                 && (self.view == View::Manager || ours)
             {
-                let selection = ui::TerminalSelection::new(screen.clone(), mouse.row, mouse.column);
-                drop(parser);
-                self.selection = Some(selection);
-            } else if self.view != View::Manager {
-                let bytes = input::mouse(mouse, mode, screen.mouse_protocol_encoding());
-                drop(parser);
-                child.write(&bytes)?;
+                self.selection = Some(ui::TerminalSelection::new(
+                    screen.clone(),
+                    mouse.row,
+                    mouse.column,
+                ));
+            } else if self.view != View::Manager || ours {
+                child.send(Input::Mouse(mouse))?;
             }
         }
         Ok(outcome)
@@ -1410,7 +1518,7 @@ impl App {
         let area = self.content_area(size);
         for session in self.sessions.values() {
             for child in session.children.iter().flatten() {
-                child.resize(area.width, area.height)?;
+                child.send(Input::Resize(area.width, area.height))?;
             }
         }
         Ok(())
@@ -1419,9 +1527,7 @@ impl App {
     fn copy(&mut self, host: &mut Host, text: String) -> Result<()> {
         // OSC 52 also reaches the host clipboard over SSH. Native commands cover
         // local terminals that disable OSC 52 or cannot expose it to Ctrl-V.
-        if crate::clipboard::copy(&text).is_err() {
-            tracing::debug!("Native clipboard unavailable; use the terminal clipboard");
-        }
+        self.native_clipboard.copy(text.clone());
         let encoded = base64::engine::general_purpose::STANDARD.encode(&text);
         write!(host.backend_mut(), "\x1b]52;c;{encoded}\x1b\\")?;
         host.backend_mut().flush()?;
@@ -1439,13 +1545,7 @@ impl App {
         } else if let Some(form) = self.editing.as_ref().and_then(|id| self.forms.get_mut(id)) {
             form.paste(text);
         } else if let Some(child) = self.session().and_then(|session| session.child(self.view)) {
-            let bracketed = child
-                .parser
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .screen()
-                .bracketed_paste();
-            child.write(&input::paste(text, bracketed))?;
+            child.send(Input::Paste(text.to_owned()))?;
         }
         Ok(())
     }
