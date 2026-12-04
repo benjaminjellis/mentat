@@ -539,18 +539,29 @@ fn opens_selected_linear_issue_and_reports_opener_errors() {
 }
 
 #[test]
-#[cfg(target_os = "macos")]
 fn workspace_shortcuts_open_the_selected_directory_and_report_errors() {
     let temp = fixture();
     let bin = temp.path().join("bin");
     fs::create_dir(&bin).unwrap();
-    let opener = bin.join("open");
+    let terminal_opener = bin.join(if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "ghostty"
+    });
+    let opener = bin.join(if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    });
     fs::write(
         &opener,
         "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$OPENED_PATH\"\n",
     )
     .unwrap();
     fs::set_permissions(&opener, fs::Permissions::from_mode(0o700)).unwrap();
+    if terminal_opener != opener {
+        fs::copy(&opener, &terminal_opener).unwrap();
+    }
     let capture = temp.path().join("opened-path");
     let mut host = start_with_env(
         &temp,
@@ -566,19 +577,44 @@ fn workspace_shortcuts_open_the_selected_directory_and_report_errors() {
     assert!(directory.is_dir());
     assert_eq!(
         fs::read_to_string(&capture).unwrap(),
-        format!("-a\nGhostty\n{}\n", directory.display())
+        if cfg!(target_os = "macos") {
+            format!("-a\nGhostty\n{}\n", directory.display())
+        } else {
+            format!("+new-window\n--working-directory={}\n", directory.display())
+        }
     );
+    let files = if cfg!(target_os = "macos") {
+        "Finder"
+    } else {
+        "file manager"
+    };
     host.write(b"F").unwrap();
-    wait_for(&host, "Opened in Finder.");
+    wait_for(&host, &format!("Opened in {files}."));
     assert_eq!(
         fs::read_to_string(&capture).unwrap(),
-        format!("-a\nFinder\n{}\n", directory.display())
+        if cfg!(target_os = "macos") {
+            format!("-a\nFinder\n{}\n", directory.display())
+        } else {
+            format!("{}\n", directory.display())
+        }
     );
     assert!(!temp.path().join("checkouts/TEST-1").exists());
 
     fs::write(&opener, "#!/bin/sh\nexit 1\n").unwrap();
     host.write(b"F").unwrap();
-    wait_for(&host, "Could not open Finder.");
+    // The Linux file-manager error wraps in the narrow activity pane.
+    wait_for(&host, "Could not open");
+    wait_for(
+        &host,
+        if cfg!(target_os = "macos") {
+            "Finder."
+        } else {
+            "manager."
+        },
+    );
+    fs::write(&terminal_opener, "#!/bin/sh\nexit 1\n").unwrap();
+    host.write(b"T").unwrap();
+    wait_for(&host, "Could not open Ghostty.");
     quit(&mut host, false);
 }
 

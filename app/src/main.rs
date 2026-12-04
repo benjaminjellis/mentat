@@ -6,6 +6,7 @@ mod cli;
 mod clipboard;
 mod codex_session;
 mod config;
+mod desktop;
 mod host;
 mod issue_form;
 mod linear_state;
