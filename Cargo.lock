@@ -57,6 +57,7 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "ui",
+ "vt100",
 ]
 
 [[package]]

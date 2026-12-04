@@ -4,64 +4,9 @@ use serde_json::{Value, json};
 use std::fs;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-    mpsc::{self, Receiver, TryRecvError},
-};
-use std::thread::{self, JoinHandle};
+use std::sync::{Arc, atomic::AtomicBool};
 
-pub struct Startup {
-    receiver: Receiver<Result<Config>>,
-    worker: Option<JoinHandle<()>>,
-    cancel: Arc<AtomicBool>,
-    pub paste: Option<linear::Issue>,
-}
-
-impl Startup {
-    pub fn start(mut config: Config, paste: Option<linear::Issue>) -> Self {
-        let cancel = Arc::new(AtomicBool::new(false));
-        let worker_cancel = cancel.clone();
-        let (sender, receiver) = mpsc::channel();
-        let span = tracing::Span::current();
-        let worker = thread::spawn(move || {
-            let _entered = span.enter();
-            let started = std::time::Instant::now();
-            let result = prepare(&mut config, worker_cancel).map(|()| config);
-            tracing::debug!(
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                success = result.is_ok(),
-                "Agent preparation finished"
-            );
-            let _ = sender.send(result);
-        });
-        Self {
-            receiver,
-            worker: Some(worker),
-            cancel,
-            paste,
-        }
-    }
-
-    pub fn poll(&self) -> Result<Option<Config>> {
-        match self.receiver.try_recv() {
-            Ok(result) => result.map(Some),
-            Err(TryRecvError::Empty) => Ok(None),
-            Err(error) => Err(error).context("Agent startup stopped unexpectedly"),
-        }
-    }
-}
-
-impl Drop for Startup {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-    }
-}
-
-fn prepare(config: &mut Config, cancel: Arc<AtomicBool>) -> Result<()> {
+pub fn prepare(config: &mut Config, cancel: Arc<AtomicBool>) -> Result<()> {
     if !config.agent_mode {
         return Ok(());
     }

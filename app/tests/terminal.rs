@@ -112,6 +112,171 @@ fn fixture() -> tempfile::TempDir {
     temp
 }
 
+fn delayed_jj(temp: &tempfile::TempDir, arguments: &str) -> Vec<std::ffi::OsString> {
+    let bin = temp.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let real_jj = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|directory| directory.join("jj"))
+        .find(|path| path.is_file())
+        .unwrap();
+    let wrapper = bin.join("jj");
+    fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+case " $* " in *"$PAUSE_ARGS"*)
+    touch "$GATE"
+    while [ ! -f "$RELEASE" ]; do sleep 0.01; done
+esac
+exec "$REAL_JJ" "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    vec![
+        format!("PATH={}:{}", bin.display(), std::env::var("PATH").unwrap()).into(),
+        format!("REAL_JJ={}", real_jj.display()).into(),
+        format!("PAUSE_ARGS={arguments}").into(),
+        format!("GATE={}/gate", temp.path().display()).into(),
+        format!("RELEASE={}/release", temp.path().display()).into(),
+    ]
+}
+
+fn wait_for_gate(temp: &tempfile::TempDir) {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !temp.path().join("gate").exists() {
+        assert!(
+            Instant::now() < deadline,
+            "Background operation did not reach the gate"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn workspace_creation_keeps_navigation_live_and_preserves_queued_input() {
+    let temp = fixture();
+    let mut host = start_with_env(&temp, &delayed_jj(&temp, "workspace add"));
+    wait_for(&host, "TEST-1");
+    host.write(b"tprintf 'QUEUED-%s\\n' INPUT\r").unwrap();
+    wait_for_gate(&temp);
+    host.write(b"\x07?").unwrap();
+    wait_for(&host, "Keyboard shortcuts");
+    fs::write(temp.path().join("release"), "go").unwrap();
+    host.write(b"?t").unwrap();
+    wait_for(&host, "QUEUED-INPUT");
+    quit(&mut host, true);
+}
+
+#[test]
+fn workspace_cleanup_keeps_another_terminal_responsive() {
+    let temp = fixture();
+    let mut seed = start(&temp);
+    wait_for(&seed, "TEST-1");
+    seed.write(b"tprintf 'SEED-%s\\n' READY\r").unwrap();
+    wait_for(&seed, "SEED-READY");
+    quit(&mut seed, true);
+    let retained = temp.path().join("checkouts/TEST-1/keep.txt");
+    fs::write(&retained, "local work").unwrap();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let options = sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(temp.path().join("state/mentat/mentat.db"));
+            let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
+            sqlx::query("UPDATE workspaces SET cleanup = 1 WHERE ticket_id = 'ticket-1'")
+                .execute(&pool)
+                .await
+                .unwrap();
+            pool.close().await;
+        });
+    let mut host = start_with_env(&temp, &delayed_jj(&temp, "diff --summary"));
+    wait_for_gate(&temp);
+    host.write(b"jtprintf 'LIVE-%s\\n' INPUT\r").unwrap();
+    wait_for(&host, "LIVE-INPUT");
+    host.write(b"\x07?").unwrap();
+    wait_for(&host, "Keyboard shortcuts");
+    fs::write(temp.path().join("release"), "go").unwrap();
+    host.write(b"?").unwrap();
+    quit(&mut host, true);
+    assert_eq!(fs::read_to_string(retained).unwrap(), "local work");
+}
+
+#[test]
+fn slow_version_control_keeps_terminal_input_live() {
+    let temp = fixture();
+    let mut host = start_with_env(&temp, &delayed_jj(&temp, "describe @"));
+    wait_for(&host, "TEST-1");
+    host.write(b"tprintf 'SHELL-%s\\n' READY\r").unwrap();
+    wait_for(&host, "SHELL-READY");
+    host.write(b"\x07d").unwrap();
+    wait_for_gate(&temp);
+    host.write(b"tprintf 'LIVE-%s\\n' INPUT\r").unwrap();
+    wait_for(&host, "LIVE-INPUT");
+    fs::write(temp.path().join("release"), "go").unwrap();
+    quit(&mut host, true);
+}
+
+#[test]
+fn a_child_that_stops_reading_cannot_block_navigation_or_shutdown() {
+    let temp = fixture();
+    let shell = temp.path().join("unread-shell");
+    fs::write(
+        &shell,
+        "#!/bin/sh\nstty raw -echo\nprintf UNREAD-READY\nexec sleep 300\n",
+    )
+    .unwrap();
+    fs::set_permissions(&shell, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut host = start_with_env(&temp, &[format!("SHELL={}", shell.display()).into()]);
+    wait_for(&host, "TEST-1");
+    host.write(b"t").unwrap();
+    wait_for(&host, "UNREAD-READY");
+    let paste = format!("\x1b[200~{}\x1b[201~", "x".repeat(512 * 1024));
+    host.write(paste.as_bytes()).unwrap();
+    host.write(b"\x07?").unwrap();
+    wait_for(&host, "Keyboard shortcuts");
+    host.write(b"?").unwrap();
+    quit(&mut host, true);
+}
+
+#[test]
+fn slow_native_clipboard_keeps_navigation_live() {
+    let temp = fixture();
+    let bin = temp.path().join("clipboard-bin");
+    fs::create_dir(&bin).unwrap();
+    for name in ["pbpaste", "wl-paste", "xclip"] {
+        let path = bin.join(name);
+        fs::write(&path, "#!/bin/sh\ntouch \"$GATE\"\nwhile [ ! -f \"$RELEASE\" ]; do sleep 0.01; done\nprintf pasted\n").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let args = [
+        "/usr/bin/env".into(),
+        "-u".into(),
+        "SSH_TTY".into(),
+        "-u".into(),
+        "SSH_CONNECTION".into(),
+        "-u".into(),
+        "LINEAR_CLIENT_ID".into(),
+        format!("XDG_CONFIG_HOME={}", temp.path().display()).into(),
+        format!("XDG_STATE_HOME={}/state", temp.path().display()).into(),
+        format!("PATH={}:{}", bin.display(), std::env::var("PATH").unwrap()).into(),
+        format!("GATE={}/gate", temp.path().display()).into(),
+        format!("RELEASE={}/release", temp.path().display()).into(),
+        env!("CARGO_BIN_EXE_mentat").into(),
+        "--shell".into(),
+    ];
+    let mut host = Session::spawn(&args, &temp.path().join("repo"), 100, 30).unwrap();
+    wait_for(&host, "TEST-1");
+    host.write(b"\x16").unwrap();
+    wait_for_gate(&temp);
+    host.write(b"?").unwrap();
+    wait_for(&host, "Keyboard shortcuts");
+    fs::write(temp.path().join("release"), "go").unwrap();
+    host.write(b"?").unwrap();
+    quit(&mut host, false);
+}
+
 #[test]
 fn startup_failures_write_private_structured_logs_without_config_secrets() {
     let temp = tempfile::tempdir().unwrap();
@@ -741,6 +906,8 @@ fn dragging_output_copies_only_the_main_pane_and_preserves_paste() {
             .count(),
         4
     );
+    // Native copies now complete off the UI thread, after the OSC 52 frame.
+    wait(&|_| fs::read_to_string(&clipboard_path).unwrap_or_default() == "alpha\nb");
     // Refocus the tool and paste using the terminal's normal bracketed paste.
     fs::write(&clipboard_path, "Ticket 1\nlpha\nbet").unwrap();
     writer.write_all(b"\r\x16").unwrap();
