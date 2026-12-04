@@ -23,7 +23,6 @@ use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use std::{
     collections::{HashMap, HashSet},
     io::{self, BufWriter, IsTerminal, Write},
-    process::{Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -1124,8 +1123,8 @@ impl App {
             }
 
             KeyCode::Char('o') => self.open_in_linear()?,
-            KeyCode::Char('T') => self.open_workspace("Ghostty")?,
-            KeyCode::Char('F') => self.open_workspace("Finder")?,
+            KeyCode::Char('T') => self.open_workspace(crate::desktop::Target::Terminal)?,
+            KeyCode::Char('F') => self.open_workspace(crate::desktop::Target::Files)?,
             KeyCode::Char('b') => self.create_bookmark()?,
             KeyCode::Char('d') => self.describe_ticket()?,
             KeyCode::Char('p') => self.push_ticket()?,
@@ -1322,26 +1321,24 @@ impl App {
         })
     }
 
-    fn open_workspace(&mut self, application: &str) -> Result<()> {
-        anyhow::ensure!(cfg!(target_os = "macos"), "This shortcut requires macOS");
+    fn open_workspace(&mut self, target: crate::desktop::Target) -> Result<()> {
+        let application = target.name();
         let issue = self.selected_issue()?;
         self.record(
             issue.id.clone(),
             format!("Opening {} in {application}…", issue.identifier),
         );
-        let application = application.to_owned();
         self.ticket_operation(issue, move |directory, _| {
-            let status = Command::new("open")
-                .args(["-a", &application])
-                .arg(directory)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .with_context(|| format!("Cannot open workspace in {application}"))?;
+            let status = target.command(directory).status().with_context(|| {
+                format!(
+                    "Cannot open workspace in {application}. {}",
+                    target.requirements()
+                )
+            })?;
             anyhow::ensure!(
                 status.success(),
-                "Could not open {application}. Check that {application} is installed."
+                "Could not open {application}. {}",
+                target.requirements()
             );
             Ok(format!("Opened in {application}."))
         })
