@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     fs,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -8,6 +9,7 @@ use std::{
 
 use crate::settings::WorkspaceKind;
 use anyhow::{Context, Result, ensure};
+use linear::TicketState;
 use sha2::{Digest, Sha256};
 use sqlx::{
     ConnectOptions, Row, SqlitePool,
@@ -344,14 +346,17 @@ impl Workspaces {
         Ok(())
     }
 
-    pub fn mark_closed(&self, ids: &[String]) -> Result<()> {
-        for id in ids {
+    pub fn update_ticket_states(&self, states: &HashMap<String, TicketState>) -> Result<()> {
+        for (id, state) in states {
+            let cleanup = *state == TicketState::Closed;
             self.runtime.block_on(
                 sqlx::query(
-                    "UPDATE workspaces SET cleanup = 1 WHERE repository = ? AND ticket_id = ?",
+                    "UPDATE workspaces SET cleanup = ? WHERE repository = ? AND ticket_id = ? AND cleanup <> ?",
                 )
+                .bind(cleanup)
                 .bind(&self.repository)
                 .bind(id)
+                .bind(cleanup)
                 .execute(&self.pool),
             )?;
         }
@@ -799,7 +804,9 @@ mod tests {
         assert_ne!(jj_workspace.path, git_workspace.path);
         assert_eq!(git_workspace.path.parent().unwrap(), checkouts);
         assert!(git_store.conversation("one", "codex").unwrap().is_none());
-        git_store.mark_closed(&["one".into()]).unwrap();
+        git_store
+            .update_ticket_states(&HashMap::from([("one".into(), TicketState::Closed)]))
+            .unwrap();
         assert!(!jj_store.list().unwrap()[0].cleanup);
         assert!(jj_store.ensure("one", "TEST-1").is_ok());
     }
@@ -833,7 +840,9 @@ mod tests {
         let record = store.ensure("one", "TEST-1").unwrap();
         assert_eq!(record.path, stored);
         assert_eq!(store.ensure("one", "TEST-1").unwrap().path, stored);
-        store.mark_closed(&["one".into()]).unwrap();
+        store
+            .update_ticket_states(&HashMap::from([("one".into(), TicketState::Closed)]))
+            .unwrap();
         assert!(store.cleanup(&store.list().unwrap()[0]).unwrap());
         let first = store.ensure("one", "TEST-1").unwrap();
         let other = temp.path().join("other/repo");
@@ -915,18 +924,42 @@ mod tests {
             Some("claude-id")
         );
         assert!(store.cleanup(&first).is_err());
-        store.mark_closed(&["one".into()]).unwrap();
+        store
+            .update_ticket_states(&HashMap::from([("one".into(), TicketState::Closed)]))
+            .unwrap();
         let first = store
             .list()
             .unwrap()
             .into_iter()
             .find(|w| w.ticket_id == "one")
             .unwrap();
+        store.update_ticket_states(&HashMap::new()).unwrap();
+        assert!(store.ensure("one", "TEST-1").is_err());
         let lock = store.lock(&first).unwrap();
         assert!(store.cleanup(&first).is_err());
         drop(lock);
         fs::write(first.path.join("work"), "keep me").unwrap();
         assert!(!store.cleanup(&first).unwrap());
+
+        store
+            .update_ticket_states(&HashMap::from([("one".into(), TicketState::Open)]))
+            .unwrap();
+        let reopened = store.ensure("one", "TEST-1").unwrap();
+        assert!(!reopened.cleanup);
+        assert_eq!(reopened.path, first.path);
+        assert_eq!(
+            fs::read_to_string(reopened.path.join("work")).unwrap(),
+            "keep me"
+        );
+        assert_eq!(
+            store.conversation("one", "codex").unwrap().as_deref(),
+            Some("codex-id")
+        );
+        assert!(store.cleanup(&first).is_err());
+        store
+            .update_ticket_states(&HashMap::from([("one".into(), TicketState::Closed)]))
+            .unwrap();
+
         fs::remove_file(first.path.join("work")).unwrap();
         let commit = if kind == WorkspaceKind::Git {
             fs::write(first.path.join("result"), "committed work").unwrap();
@@ -959,7 +992,9 @@ mod tests {
             assert_eq!(git(&repo, &["rev-parse", &first.name]).unwrap(), commit);
             let reopened = store.ensure("one", "TEST-1").unwrap();
             assert!(reopened.path.join("result").is_file());
-            store.mark_closed(&["one".into()]).unwrap();
+            store
+                .update_ticket_states(&HashMap::from([("one".into(), TicketState::Closed)]))
+                .unwrap();
             let reopened = store
                 .list()
                 .unwrap()

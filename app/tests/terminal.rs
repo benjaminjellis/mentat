@@ -168,7 +168,7 @@ fn workspace_creation_keeps_navigation_live_and_preserves_queued_input() {
 }
 
 #[test]
-fn workspace_cleanup_keeps_another_terminal_responsive() {
+fn workspace_cleanup_waits_for_confirmed_ticket_state() {
     let temp = fixture();
     let mut seed = start(&temp);
     wait_for(&seed, "TEST-1");
@@ -192,7 +192,7 @@ fn workspace_cleanup_keeps_another_terminal_responsive() {
             pool.close().await;
         });
     let mut host = start_with_env(&temp, &delayed_jj(&temp, "diff --summary"));
-    wait_for_gate(&temp);
+    wait_for(&host, "TEST-1");
     host.write(b"jtprintf 'LIVE-%s\\n' INPUT\r").unwrap();
     wait_for(&host, "LIVE-INPUT");
     host.write(b"\x07?").unwrap();
@@ -200,6 +200,7 @@ fn workspace_cleanup_keeps_another_terminal_responsive() {
     fs::write(temp.path().join("release"), "go").unwrap();
     host.write(b"?").unwrap();
     quit(&mut host, true);
+    assert!(!temp.path().join("gate").exists());
     assert_eq!(fs::read_to_string(retained).unwrap(), "local work");
 }
 
