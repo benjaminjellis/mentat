@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::future::Future;
 use std::{
+    collections::HashMap,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
@@ -57,9 +58,15 @@ pub enum Progress {
     Status(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TicketState {
+    Open,
+    Closed,
+}
+
 pub struct SyncResult {
     pub snapshot: Snapshot,
-    pub closed: Vec<String>,
+    pub ticket_states: HashMap<String, TicketState>,
     pub workspace: Workspace,
 }
 
@@ -134,17 +141,20 @@ pub async fn sync(
         store.save_tokens(config, &tokens).await?;
     }
     let snapshot = fetch(&client, cancel).await?;
-    let closed = closed_tickets(&client, tracked, cancel).await?;
+    let ticket_states = ticket_states(&client, tracked, cancel).await?;
     store.save_cache(config, &snapshot).await?;
     tracing::info!(
         elapsed_ms = started.elapsed().as_millis() as u64,
         issue_count = snapshot.issues.len(),
-        closed_count = closed.len(),
+        closed_count = ticket_states
+            .values()
+            .filter(|state| **state == TicketState::Closed)
+            .count(),
         "Linear sync finished"
     );
     Ok(SyncResult {
         snapshot,
-        closed,
+        ticket_states,
         workspace,
     })
 }
@@ -177,22 +187,22 @@ async fn fetch_workspace(client: &Client, cancel: &AtomicBool) -> Result<Workspa
     .await
 }
 
-async fn closed_tickets(
+async fn ticket_states(
     client: &Client,
     tracked: &[String],
     cancel: &AtomicBool,
-) -> Result<Vec<String>> {
+) -> Result<HashMap<String, TicketState>> {
     #[derive(Deserialize)]
-    struct TicketState {
+    struct Ticket {
         state: State,
     }
     #[derive(Deserialize)]
     struct State {
         r#type: String,
     }
-    let mut closed = Vec::new();
+    let mut states = HashMap::new();
     for id in tracked {
-        let ticket: TicketState = request(cancel, Duration::from_secs(15), async {
+        let ticket: Ticket = request(cancel, Duration::from_secs(15), async {
             client
                 .execute(
                     "query MentatTicketState($id: String!) { issue(id: $id) { state { type } } }",
@@ -206,11 +216,14 @@ async fn closed_tickets(
                 })
         })
         .await?;
-        if matches!(ticket.state.r#type.as_str(), "completed" | "canceled") {
-            closed.push(id.clone());
-        }
+        let state = if matches!(ticket.state.r#type.as_str(), "completed" | "canceled") {
+            TicketState::Closed
+        } else {
+            TicketState::Open
+        };
+        states.insert(id.clone(), state);
     }
-    Ok(closed)
+    Ok(states)
 }
 
 async fn fetch(client: &Client, cancel: &AtomicBool) -> Result<Snapshot> {
@@ -362,13 +375,18 @@ mod tests {
         }
         let tracked = ["completed", "canceled", "started", "backlog"].map(str::to_owned);
         assert_eq!(
-            closed_tickets(&client, &tracked, &AtomicBool::new(false))
+            ticket_states(&client, &tracked, &AtomicBool::new(false))
                 .await
                 .unwrap(),
-            ["completed", "canceled"]
+            HashMap::from([
+                ("completed".into(), TicketState::Closed),
+                ("canceled".into(), TicketState::Closed),
+                ("started".into(), TicketState::Open),
+                ("backlog".into(), TicketState::Open),
+            ])
         );
         assert!(
-            closed_tickets(&client, &["missing".into()], &AtomicBool::new(false))
+            ticket_states(&client, &["missing".into()], &AtomicBool::new(false))
                 .await
                 .is_err()
         );

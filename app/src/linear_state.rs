@@ -1,7 +1,7 @@
 use ::linear::{Config, Issue, Progress, Snapshot, Store, SyncResult};
 use std::future::Future;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -41,7 +41,7 @@ pub struct Linear {
     editing_busy: bool,
     picker_pending: bool,
     pub tracked: Vec<String>,
-    pub closed: Vec<String>,
+    pub ticket_states: HashMap<String, ::linear::TicketState>,
     config: Option<Config>,
     store: Store,
     receiver: Option<Receiver<Update>>,
@@ -78,7 +78,7 @@ impl Linear {
             search_query: String::new(),
             status_filter: None,
             tracked,
-            closed: Vec::new(),
+            ticket_states: HashMap::new(),
             status: "Linear: not connected".into(),
             busy_since: None,
             editing_busy: false,
@@ -408,7 +408,7 @@ impl Linear {
                     match result {
                         Ok(result) => {
                             self.workspace = Some(result.workspace.clone());
-                            self.closed = result.closed;
+                            self.ticket_states.extend(result.ticket_states);
                             let snapshot = result.snapshot;
                             let selected = self.issue().map(|issue| issue.id.clone());
                             self.status = format!(
@@ -501,7 +501,7 @@ mod tests {
         sender
             .send(Update::Done(Ok(SyncResult {
                 snapshot,
-                closed: vec![],
+                ticket_states: HashMap::from([("2".into(), ::linear::TicketState::Open)]),
                 workspace: ::linear::Workspace {
                     id: "test".into(),
                     name: "Test".into(),
@@ -509,6 +509,10 @@ mod tests {
             })))
             .unwrap();
         state.poll();
+        assert_eq!(
+            state.ticket_states.get("2"),
+            Some(&::linear::TicketState::Open)
+        );
         assert_eq!(state.issue().unwrap().identifier, "APP-2");
         let mut updated = state.issue().unwrap().clone();
         updated.title = "Renamed".into();

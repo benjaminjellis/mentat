@@ -34,6 +34,30 @@ use std::{
 /// often, and wait at most this long for the next host event.
 const FRAME: Duration = Duration::from_millis(16);
 const POLL: Duration = Duration::from_millis(16);
+const CLEANUP_DELAY: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Default)]
+struct CleanupSchedule {
+    deadlines: HashMap<String, Instant>,
+}
+
+impl CleanupSchedule {
+    fn observe(&mut self, id: &str, state: ::linear::TicketState, now: Instant) {
+        if state == ::linear::TicketState::Closed {
+            self.deadlines
+                .entry(id.into())
+                .or_insert(now + CLEANUP_DELAY);
+        } else {
+            self.deadlines.remove(id);
+        }
+    }
+
+    fn due(&self, id: &str, now: Instant) -> bool {
+        self.deadlines
+            .get(id)
+            .is_some_and(|deadline| now >= *deadline)
+    }
+}
 
 /// What a mouse event asks of us: text for the host clipboard, and whether our
 /// own view changed. Events forwarded to a child redraw when the child answers.
@@ -90,7 +114,8 @@ struct App {
     cleanup_scan: Option<Task<Vec<Workspace>>>,
     cleanup: Option<Task<Vec<CleanupResult>>>,
     cleaning: HashSet<String>,
-    closed: Vec<String>,
+    ticket_states: HashMap<String, ::linear::TicketState>,
+    cleanup_schedule: CleanupSchedule,
     help: bool,
     status: bool,
     quit_prompt: bool,
@@ -179,7 +204,8 @@ fn load(config: Config) -> Result<App> {
         cleanup_scan: None,
         cleanup: None,
         cleaning: HashSet::new(),
-        closed: Vec::new(),
+        ticket_states: HashMap::new(),
+        cleanup_schedule: CleanupSchedule::default(),
         help: false,
         status: false,
         quit_prompt: false,
@@ -501,17 +527,32 @@ impl App {
         redraw
     }
 
-    /// Retire workspaces whose tickets closed, and refresh issues on a timer.
+    /// Reconcile workspace states, and refresh issues on a timer.
     fn poll_linear(&mut self) -> Result<bool> {
-        if !self.linear.closed.is_empty() {
-            self.closed.append(&mut self.linear.closed);
-            self.next_cleanup = Instant::now();
+        let mut redraw = false;
+        if !self.linear.ticket_states.is_empty() {
+            let now = Instant::now();
+            for (id, state) in self.linear.ticket_states.drain() {
+                self.cleanup_schedule.observe(&id, state, now);
+                if self.ticket_states.insert(id.clone(), state) != Some(state)
+                    && state == ::linear::TicketState::Closed
+                {
+                    record_event(
+                        &mut self.activity,
+                        id,
+                        "Ticket closed; terminals will close and workspace cleanup will start in 10 minutes."
+                            .into(),
+                    );
+                    redraw = true;
+                }
+            }
+            self.next_cleanup = now;
         }
         if Instant::now() >= self.next_refresh {
             self.linear.start(false);
             self.next_refresh = Instant::now() + Duration::from_secs(60);
         }
-        Ok(false)
+        Ok(redraw)
     }
 
     /// Advance every ticket: finish agent startup, reap exited terminals, and
@@ -617,6 +658,8 @@ impl App {
                         let message = match result {
                             Ok(true) => {
                                 self.linear.tracked.retain(|tracked| tracked != &id);
+                                self.ticket_states.remove(&id);
+                                self.cleanup_schedule.deadlines.remove(&id);
                                 "Closed ticket workspace removed.".into()
                             }
                             Ok(false) => {
@@ -641,39 +684,40 @@ impl App {
             match result {
                 Ok(records) => {
                     let mut candidates = Vec::new();
-                    let mut retired = Vec::new();
                     for record in records.into_iter().filter(|record| record.cleanup) {
+                        if self.ticket_states.get(&record.ticket_id)
+                            != Some(&::linear::TicketState::Closed)
+                        {
+                            continue;
+                        }
+                        if !self.cleanup_schedule.due(&record.ticket_id, Instant::now()) {
+                            continue;
+                        }
                         if self.operations.contains_key(&record.ticket_id) {
                             continue;
                         }
-                        if self
-                            .sessions
-                            .get(&record.ticket_id)
-                            .is_some_and(TicketSession::has_children)
-                        {
-                            self.record(
-                                record.ticket_id,
-                                "Closed ticket workspace retained until its terminals exit.".into(),
-                            );
-                            redraw = true;
-                            continue;
-                        }
-                        if let Some(session) = self.sessions.remove(&record.ticket_id) {
-                            retired.push(session);
+                        let session = self.sessions.remove(&record.ticket_id);
+                        if session.is_some() && self.current.as_ref() == Some(&record.ticket_id) {
+                            self.view = View::Manager;
                         }
                         self.cleaning.insert(record.ticket_id.clone());
-                        candidates.push(record);
+                        candidates.push((record, session));
                     }
                     if !candidates.is_empty() {
+                        redraw = true;
                         let workspaces = self.workspaces.clone();
                         self.cleanup = Some(Task::spawn(move |cancel| {
-                            drop(retired); // Release idle session locks off the UI thread.
                             let mut results = Vec::new();
-                            for record in candidates {
-                                if cancel.load(Ordering::Relaxed) {
-                                    break;
-                                }
-                                let result = workspaces.cleanup(&record);
+                            for (record, session) in candidates {
+                                let result = (|| {
+                                    if let Some(mut session) = session {
+                                        session.shutdown()?;
+                                    }
+                                    if cancel.load(Ordering::Relaxed) {
+                                        return Ok(false);
+                                    }
+                                    workspaces.cleanup(&record)
+                                })();
                                 results.push(CleanupResult {
                                     ticket: record.ticket_id,
                                     result,
@@ -694,9 +738,9 @@ impl App {
             && Instant::now() >= self.next_cleanup
         {
             let workspaces = self.workspaces.clone();
-            let closed = std::mem::take(&mut self.closed);
+            let ticket_states = self.ticket_states.clone();
             self.cleanup_scan = Some(Task::spawn(move |_| {
-                workspaces.mark_closed(&closed)?;
+                workspaces.update_ticket_states(&ticket_states)?;
                 workspaces.list()
             }));
         }
@@ -1655,5 +1699,30 @@ fn record_event(activity: &mut HashMap<String, Vec<String>>, id: String, message
     ));
     if events.len() > 200 {
         events.remove(0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::linear::TicketState::{Closed, Open};
+
+    #[test]
+    fn cleanup_delay_survives_refreshes_and_resets_when_a_ticket_reopens() {
+        let mut schedule = CleanupSchedule::default();
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(600);
+        assert!(!schedule.due("ticket", deadline));
+
+        schedule.observe("ticket", Closed, now);
+        schedule.observe("ticket", Closed, now + Duration::from_secs(60));
+        assert!(!schedule.due("ticket", deadline - Duration::from_millis(1)));
+        assert!(schedule.due("ticket", deadline));
+
+        schedule.observe("ticket", Open, deadline);
+        assert!(!schedule.due("ticket", deadline + CLEANUP_DELAY));
+        schedule.observe("ticket", Closed, deadline);
+        assert!(!schedule.due("ticket", deadline));
+        assert!(schedule.due("ticket", deadline + CLEANUP_DELAY));
     }
 }

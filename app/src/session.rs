@@ -147,10 +147,6 @@ impl TicketSession {
         self.child(self.last).is_some()
     }
 
-    pub fn has_children(&self) -> bool {
-        self.preparation.is_some() || self.children.iter().any(Option::is_some)
-    }
-
     pub fn protected(&self) -> bool {
         self.pane(Pane::Editor).is_some()
             || self.pane(Pane::Shell).is_some()
